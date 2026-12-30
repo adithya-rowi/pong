@@ -251,6 +251,12 @@ type DockerBackend struct {
 	// engineKnown/podman record which engine answered /_ping.
 	engineKnown atomic.Bool
 	podman      atomic.Bool
+	// legacyBridgeGateways is set when the engine refused the Docker Engine 28+
+	// isolated-gateway network options (com.docker.network.bridge.gateway_mode_*)
+	// and the runner fell back to a plain bridge task network. Local compatibility
+	// patch for Docker Engine < 28; on such engines task networks are not
+	// gateway-isolated.
+	legacyBridgeGateways atomic.Bool
 }
 
 // hostRoot reads one of the host roots hostRootMu guards.
@@ -653,7 +659,7 @@ func (b *DockerBackend) checkNetwork(ctx context.Context, name string, internal 
 				if !b.cfg.AllowUnisolatedPodmanBridge {
 					return fmt.Errorf("existing task network %s on Podman cannot enforce isolated bridge gateways; use Docker Engine 28+ or set %s=1 to explicitly opt in", name, EnvAllowUnisolatedPodmanBridge)
 				}
-			} else if existing.Options[bridgeIPv4Mode] != "isolated" || existing.Options[bridgeInhibitIPv4] != "true" || (existing.EnableIPv6 && existing.Options[bridgeIPv6Mode] != "isolated") {
+			} else if !b.legacyBridgeGateways.Load() && (existing.Options[bridgeIPv4Mode] != "isolated" || existing.Options[bridgeInhibitIPv4] != "true" || (existing.EnableIPv6 && existing.Options[bridgeIPv6Mode] != "isolated")) {
 				return fmt.Errorf("existing task network %s lacks isolated bridge gateways", name)
 			}
 		}
@@ -706,6 +712,16 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 		if rerr != nil {
 			log.Printf("[runner] reclaim task networks: %v", rerr)
 		}
+		created, err = b.createNetwork(ctx, name, payload)
+	}
+	// Local compatibility patch: Docker Engine < 28 rejects the Engine 28+
+	// isolated-gateway network options. Fall back to a plain bridge task
+	// network with a loud warning instead of failing every task on this engine.
+	if err != nil && taskID != "" && internal && !b.isPodman(ctx) &&
+		(strings.Contains(err.Error(), "gateway_mode") || strings.Contains(err.Error(), "com.docker.network.bridge")) {
+		log.Printf("[runner] WARNING: this Docker engine does not support isolated task bridge gateways (%s); creating task network %s WITHOUT gateway isolation (Docker Engine 28+ is required to enforce it)", bridgeIPv4Mode, name)
+		b.legacyBridgeGateways.Store(true)
+		delete(payload, "Options")
 		created, err = b.createNetwork(ctx, name, payload)
 	}
 	if err != nil {

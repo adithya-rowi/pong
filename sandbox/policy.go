@@ -1000,10 +1000,18 @@ func (p *EgressPolicy) resolve(ctx context.Context, host string) ([]netip.Addr, 
 		host += "."
 	}
 	if p.Resolver != nil {
-		return p.Resolver(ctx, host)
+		addrs, err := p.Resolver(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		return dropSynthesizedNAT64(addrs), nil
 	}
 	if fn, ok := ctx.Value(resolverCtxKey{}).(func(ctx context.Context, host string) ([]netip.Addr, error)); ok && fn != nil {
-		return fn(ctx, host)
+		addrs, err := fn(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		return dropSynthesizedNAT64(addrs), nil
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -1013,7 +1021,30 @@ func (p *EgressPolicy) resolve(ctx context.Context, host string) ([]netip.Addr, 
 	for _, ip := range ips {
 		out = append(out, ip.Unmap())
 	}
-	return out, nil
+	return dropSynthesizedNAT64(out), nil
+}
+
+// dropSynthesizedNAT64 removes DNS64-synthesized NAT64 answers (64:ff9b::/96,
+// nat64WKP) whose embedded IPv4 is a public unicast address. Docker Desktop's
+// resolver returns such an AAAA next to the real A record; the A record stays
+// in the result, so no target is lost, while the synthesized AAAA no longer
+// trips the hard-deny list for 64:ff9b::/96. Answers embedding a private,
+// loopback, link-local or otherwise non-public IPv4 are kept, so they remain
+// denied.
+func dropSynthesizedNAT64(addrs []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		u := a.Unmap()
+		if u.Is6() && nat64WKP.Contains(u) {
+			b := u.As16()
+			v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			if v4.IsGlobalUnicast() && !v4.IsPrivate() {
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // ResolveAndCheck validates host against the allowlist, resolves DNS once if host is

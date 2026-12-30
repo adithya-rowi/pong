@@ -1,0 +1,29 @@
+# Local fix for Docker Desktop on Windows (layer over docker-compose.ghcr.yml +
+# docker-compose.desktop.yml):
+#
+#   docker compose -f docker-compose.ghcr.yml -f docker-compose.desktop.yml -f docker-compose.local.yml up -d
+#
+# Why: the desktop overlay moves the panel's /app/data into the named volume
+# `data`, but the runner still bind-mounts ./data/tasks and ./data/egress-audit
+# from the host. The panel writes each task's workspace into the named volume,
+# the runner spawns workers with the (empty) host folder, and every worker Bash
+# call fails with `chdir to cwd ("/workspace/i2") failed: no such file or
+# directory`.
+#
+# This overlay gives the runner the same named volume at /app/data and points
+# its HOST-side workspace paths at the volume's directory on the Docker VM
+# filesystem, so worker bind mounts resolve to the panel's files. The volume
+# name follows the Compose project name (directory name `pong`): pong_data.
+services:
+  artex-runner:
+    volumes: !override
+      - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      - data:/app/data
+      - skills:/app/skills:ro
+    environment:
+      ARTEX_HOST_WORKSPACE_ROOT: /var/lib/docker/volumes/pong_data/_data/tasks
+      ARTEX_HOST_AUDIT_ROOT: /var/lib/docker/volumes/pong_data/_data/egress-audit
+
+volumes:
+  data:
+  skills:
